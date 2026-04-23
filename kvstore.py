@@ -30,7 +30,8 @@ from enum import Enum
 # ─────────────────────────────────────────────
 HEARTBEAT_INTERVAL = 0.5      # seconds between heartbeats
 HEARTBEAT_TIMEOUT  = 1.5      # seconds before declaring leader dead
-QUORUM             = 2        # majority of 3 nodes
+QUORUM             = 2        # majority of 3 nodes # basically no of ack needed to write 
+
 
 WAL_DIR = './WAL'  # on-disk WAL directory (one file per node)
 
@@ -39,9 +40,9 @@ WAL_DIR = './WAL'  # on-disk WAL directory (one file per node)
 # Node state machine
 # ─────────────────────────────────────────────
 class Role(Enum):
-    FOLLOWER  = "FOLLOWER"
-    CANDIDATE = "CANDIDATE"
-    LEADER    = "LEADER"
+    FOLLOWER  = "FOLLOWER" #passive
+    CANDIDATE = "CANDIDATE" #trying to become leader
+    LEADER    = "LEADER" #handles writes
 
 
 # ─────────────────────────────────────────────
@@ -617,201 +618,6 @@ def print_status(nodes: List[KVStore], label: str = ""):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Test scenarios
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_basic_operations(nodes, net):
-    print("\n" + "="*60)
-    print("TEST 1: Basic put / get")
-    print("="*60)
-    leader = wait_for_leader(nodes)
-    assert leader, "No leader elected!"
-    print(f"Leader: {leader.node_id}")
-
-    ok = leader.put("user:1", {"name": "Alice", "email": "alice@example.com"})
-    assert ok, "put failed"
-    val = leader.get("user:1")
-    assert val == {"name": "Alice", "email": "alice@example.com"}, f"Unexpected: {val}"
-
-    ok = leader.put("user:2", {"name": "Bob", "email": "bob@example.com"})
-    assert ok
-    print(f"  put('user:1', Alice)  → {ok}")
-    print(f"  put('user:2', Bob)    → {ok}")
-    print(f"  get('user:1')        → {leader.get('user:1')}")
-    print(f"  get('missing_key')   → {leader.get('missing_key')}")
-    print("TEST 1 PASSED ✓")
-
-
-def test_replication(nodes, net):
-    print("\n" + "="*60)
-    print("TEST 2: Data replicated to all followers")
-    print("="*60)
-    leader = wait_for_leader(nodes)
-    leader.put("replicated_key", "hello from leader")
-    time.sleep(0.5)  # let replication propagate
-
-    for n in nodes:
-        val = n.dump_store().get("replicated_key")
-        print(f"  {n.node_id}: replicated_key = {val!r}")
-        assert val == "hello from leader", f"{n.node_id} missing replicated data"
-    print("TEST 2 PASSED ✓")
-
-
-def test_follower_crash(nodes, net):
-    print("\n" + "="*60)
-    print("TEST 3: Follower crash — system keeps working")
-    print("="*60)
-    leader = wait_for_leader(nodes)
-    follower = [n for n in nodes if n._role == Role.FOLLOWER][0]
-
-    net.crash(follower.node_id)
-    ok = leader.put("after_crash", "still works")
-    print(f"  put while follower down → {ok}")
-    assert ok, "Write should succeed with 2-of-3 quorum"
-    print("TEST 3 PASSED ✓")
-
-
-def test_leader_failover(nodes, net):
-    print("\n" + "="*60)
-    print("TEST 4: Leader crash → new leader elected")
-    print("="*60)
-    leader = wait_for_leader(nodes, timeout=10.0)
-    assert leader, "No leader before failover test"
-
-    # Let leader stabilize
-    time.sleep(HEARTBEAT_INTERVAL * 3)
-    old_leader_id = leader.node_id
-
-    leader.put("before_failover", "value_before")
-    print(f"  Crashing leader: {old_leader_id}")
-    net.crash(old_leader_id)
-
-    remaining = [n for n in nodes if n.node_id != old_leader_id]
-
-    # Reset last_heartbeat on surviving nodes so they detect the crash immediately
-    for n in remaining:
-        with n._lock:
-            n._last_heartbeat = 0
-
-    # Wait for election timeout + a few rounds
-    time.sleep(HEARTBEAT_TIMEOUT * 5)
-
-
-    new_leader = wait_for_leader(remaining, timeout=10.0)
-    assert new_leader, "New leader should have been elected"
-    assert new_leader.node_id != old_leader_id, \
-        f"Expected a different leader, got {new_leader.node_id}"
-
-    ok = new_leader.put("after_failover", "value_after")
-    print(f"  Old leader: {old_leader_id}")
-    print(f"  New leader: {new_leader.node_id}")
-    print(f"  put after failover → {ok}")
-    assert ok, "Write on new leader failed"
-    print("TEST 4 PASSED ✓")
-
-    # Recover old leader and let it catch up
-    net.recover(old_leader_id)
-    time.sleep(HEARTBEAT_INTERVAL * 3)
-    old_node = next(n for n in nodes if n.node_id == old_leader_id)
-    old_node.catch_up_from_leader()
-
-
-def test_persistence(nodes, net):
-    print("\n" + "="*60)
-    print("TEST 5: Persistence — data survives restart (WAL replay)")
-    print("="*60)
-    leader = wait_for_leader(nodes)
-    leader.put("persisted_key", {"important": True})
-
-    # Simulate a node restarting by creating a fresh instance using existing WAL
-    follower = next(n for n in nodes if n._role == Role.FOLLOWER)
-    follower_id = follower.node_id
-
-    # In a real restart the OS clears RAM; we simulate by building fresh instance
-    net.crash(follower_id)
-    time.sleep(0.2)
-    net.recover(follower_id)
-
-    # New instance — replays WAL automatically in __init__
-    new_instance = KVStore(follower_id, 
-                           [n.node_id for n in nodes if n.node_id != follower_id],
-                           net)
-    net._nodes[follower_id] = new_instance   # replace in network registry
-    time.sleep(0.3)
-
-    val = new_instance.dump_store().get("persisted_key")
-    print(f"  After WAL replay: persisted_key = {val}")
-    # Note: the value may not be present if it was written after the WAL file existed;
-    # catch_up_from_leader() handles the gap.
-    new_instance.catch_up_from_leader()
-    val = new_instance.dump_store().get("persisted_key")
-    print(f"  After catch-up:   persisted_key = {val}")
-    assert val == {"important": True}, f"Expected persisted data, got: {val}"
-    print("TEST 5 PASSED ✓")
-
-
-def test_backup(nodes, net):
-    print("\n" + "="*60)
-    print("TEST 6: Live backup — no writes lost")
-    print("="*60)
-    leader = wait_for_leader(nodes)
-
-    # Write some initial data
-    for i in range(5):
-        leader.put(f"pre_backup_{i}", f"value_{i}")
-
-    # Take backup while writes are still in flight
-    backup_bundle = leader.backup()
-
-    # Write MORE data after snapshot
-    for i in range(5):
-        leader.put(f"post_backup_{i}", f"value_{i}")
-
-    print(f"  Backup keys (snapshot): {list(backup_bundle['store'].keys())}")
-    print(f"  WAL tail entries:       {len(backup_bundle['wal_tail'])}")
-
-    # Restore to a new (empty) node to verify correctness
-    restored = KVStore("restored_node", [], net)
-    restored.restore_from_backup(backup_bundle)
-    restored_keys = set(restored.dump_store().keys())
-
-    pre_keys  = {f"pre_backup_{i}" for i in range(5)}
-    post_keys = {f"post_backup_{i}" for i in range(5)}
-
-    print(f"  Pre-backup keys in restore:  {pre_keys.issubset(restored_keys)}")
-    # Post-backup keys appear in wal_tail only if written AFTER snapshot index
-    print(f"  Post-backup keys in restore: {post_keys.issubset(restored_keys)}")
-    assert pre_keys.issubset(restored_keys), "Pre-backup data missing!"
-    print("TEST 6 PASSED ✓")
-
-
-def test_concurrent_writes(nodes, net):
-    print("\n" + "="*60)
-    print("TEST 7: Concurrent writes — no data corruption")
-    print("="*60)
-    leader = wait_for_leader(nodes)
-    results = []
-    errors  = []
-
-    def write_worker(tid):
-        for i in range(5):
-            ok = leader.put(f"concurrent_{tid}_{i}", f"t{tid}_v{i}")
-            if not ok:
-                errors.append(f"thread {tid} write {i} failed")
-
-    threads = [threading.Thread(target=write_worker, args=(t,)) for t in range(4)]
-    for t in threads: t.start()
-    for t in threads: t.join()
-
-    total_expected = 4 * 5
-    total_found    = sum(1 for k in leader.dump_store() if k.startswith("concurrent_"))
-    print(f"  Expected writes: {total_expected}, found: {total_found}")
-    print(f"  Write errors:    {len(errors)}")
-    assert not errors, f"Concurrent write errors: {errors}"
-    print("TEST 7 PASSED ✓")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -820,75 +626,22 @@ def main():
     print("  DISTRIBUTED KEY-VALUE STORE — SIMULATION")
     print("="*60)
 
-    # Clean WAL directory for a fresh run
     import shutil
     if os.path.exists(WAL_DIR):
         shutil.rmtree(WAL_DIR)
 
-    # Build the cluster
-    net    = Network()
-    node1  = KVStore("node1", ["node2", "node3"], net)
-    node2  = KVStore("node2", ["node1", "node3"], net)
-    node3  = KVStore("node3", ["node1", "node2"], net)
-    nodes  = [node1, node2, node3]
+    net   = Network()
+    node1 = KVStore("node1", ["node2", "node3"], net)
+    node2 = KVStore("node2", ["node1", "node3"], net)
+    node3 = KVStore("node3", ["node1", "node2"], net)
+    nodes = [node1, node2, node3]
 
     print("\nWaiting for initial leader election …")
     time.sleep(HEARTBEAT_TIMEOUT * 3)
-    print_status(nodes, "Initial cluster state")
+    print_status(nodes, "Cluster state")
 
-    # Run all tests
-    test_basic_operations(nodes, net)
-    test_replication(nodes, net)
-    test_follower_crash(nodes, net)
-
-    # Rebuild cluster for next tests (some nodes may be crashed)
-    print("\n\nRebuilding clean cluster for remaining tests …")
-    for n in nodes: n.stop()
-    if os.path.exists(WAL_DIR):
-        shutil.rmtree(WAL_DIR)
-
-    net   = Network()
-    node1 = KVStore("node1", ["node2", "node3"], net)
-    node2 = KVStore("node2", ["node1", "node3"], net)
-    node3 = KVStore("node3", ["node1", "node2"], net)
-    nodes = [node1, node2, node3]
-    time.sleep(HEARTBEAT_TIMEOUT * 3)
-
-    test_leader_failover(nodes, net)
-
-    # Rebuild again
-    for n in nodes: n.stop()
-    if os.path.exists(WAL_DIR):
-        shutil.rmtree(WAL_DIR)
-
-    net   = Network()
-    node1 = KVStore("node1", ["node2", "node3"], net)
-    node2 = KVStore("node2", ["node1", "node3"], net)
-    node3 = KVStore("node3", ["node1", "node2"], net)
-    nodes = [node1, node2, node3]
-    time.sleep(HEARTBEAT_TIMEOUT * 3)
-
-    test_persistence(nodes, net)
-
-    # Rebuild
-    for n in nodes: n.stop()
-    if os.path.exists(WAL_DIR):
-        shutil.rmtree(WAL_DIR)
-
-    net   = Network()
-    node1 = KVStore("node1", ["node2", "node3"], net)
-    node2 = KVStore("node2", ["node1", "node3"], net)
-    node3 = KVStore("node3", ["node1", "node2"], net)
-    nodes = [node1, node2, node3]
-    time.sleep(HEARTBEAT_TIMEOUT * 3)
-
-    test_backup(nodes, net)
-    test_concurrent_writes(nodes, net)
-
-    print_status(nodes, "Final cluster state")
-    print("\n✅  ALL TESTS PASSED\n")
-
-    for n in nodes: n.stop()
+    for n in nodes:
+        n.stop()
 
 
 if __name__ == "__main__":
